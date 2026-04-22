@@ -1,0 +1,450 @@
+---
+title: "Project"
+output: html_document
+date: "2026-04-21"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = F, message = F, comment = NA)
+```
+
+
+## Data Cleaning
+```{r}
+library(tidyverse)
+library(sf)
+library(janitor)
+
+# data cleaning
+pop.edmonton <- read.csv("2021_Federal_Census__Population_20260415 (Edmonton).csv") %>%
+  mutate(Total.Population=parse_number(Total.Population)) %>%
+  select(Neighbourhood.Number, Neighbourhood, Total.Population) %>%
+  rename(Pop=Total.Population)
+str(pop.edmonton)
+pop.calgary <- read.csv("2021_Federal_Census_Population_and_Dwellings_by_Community_20260415(calgary).csv")
+pop.calgary <- pop.calgary %>% 
+  select(COMMUNITY_CODE, COMMUNITY_NAME, TOTAL_POP_HOUSEHOLD, the_geom) %>%
+  rename(Pop=TOTAL_POP_HOUSEHOLD)
+str(pop.calgary)
+
+crime.rate.calgary <- read_csv("Community_Crime_Statistics_20260417 (calgary crime rate).csv")
+table(crime.rate.calgary$Category)
+str(crime.rate.calgary)
+
+boundaries.calgary <-read_csv("Community_District_Boundaries_-_2021_20260415 (calgary).csv")
+str(boundaries.calgary)
+
+historic.edmonton <- read_csv("Historic_Occurrences Edmonton.csv")
+str(historic.edmonton)
+
+boundaries.edmonton <- read_csv("Neighbourhood_Boundaries___2019_20260413 (edmonton).csv")
+str(boundaries.edmonton)
+edmonton <- read_csv("Statistics_Canada_Dissemination_Areas_20260415 (Edmonton).csv")
+str(edmonton)
+
+df1 <- read.csv("prairies_scores_quintiles_EN.csv")
+str(df1)
+
+lda <- st_read("lda_000b21a_e (dissemination Areas)/lda_000b21a_e.shp")
+lda
+
+
+pop.edmonton <- pop.edmonton %>%
+  mutate(Neighbourhood.Number = as.character(Neighbourhood.Number)) %>%  # for easier joining
+  select(Neighbourhood_Number = Neighbourhood.Number,
+         Neighbourhood_Name = Neighbourhood,
+         Pop_2021 = Pop) %>%
+  filter(!is.na(Pop_2021))
+
+
+pop.calgary <- pop.calgary %>%
+  mutate(
+    COMMUNITY_CODE = as.character(COMMUNITY_CODE),
+    Pop_2021 = parse_number(Pop)   # fixes character numbers
+  ) %>%
+  select(Community_Code = COMMUNITY_CODE,
+         Community_Name = COMMUNITY_NAME,
+         Pop_2021) %>%
+  filter(!is.na(Pop_2021))
+
+
+cimd_alberta <- df1 %>%
+  filter(Province == "Alberta") %>%
+  rename(
+    DAUID                     = Dissemination.Area..DA.,
+    Res_Instability_Score     = Residential.instability.Scores,
+    Ethno_Composition_Score   = Ethno.cultural.composition.Scores,
+    Econ_Dependency_Score     = Economic.dependency.Scores,
+    Sit_Vulnerability_Score   = Situational.vulnerability.Scores,
+    Res_Instability_Quintile  = Residential.instability.Quintiles,
+    Ethno_Quintile            = Ethno.cultural.composition.Quintiles,
+    Econ_Quintile             = Economic.dependency.Quintiles,
+    Sit_Quintile              = Situational.vulnerability.Quintiles
+  ) %>%
+  select(DAUID, ends_with("_Score"), ends_with("_Quintile"), DA.Population) %>%
+  mutate(DAUID = as.character(DAUID))
+
+
+crime.rate.calgary_clean <- crime.rate.calgary %>%
+  mutate(
+    Year = as.integer(Year),
+    Offence_Type = case_when(
+      Category %in% c("Assault (Non-domestic)", 
+                      "Commercial Robbery", 
+                      "Street Robbery", 
+                      "Violence 'Other' (Non-domestic)") ~ "Violent",
+      Category %in% c("Break & Enter - Commercial",
+                      "Break & Enter - Dwelling",
+                      "Break & Enter - Other Premises",
+                      "Theft FROM Vehicle",
+                      "Theft OF Vehicle") ~ "Property",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(Year == 2021) %>%
+  group_by(Community, Offence_Type) %>%
+  summarise(Crime_Count = sum(`Crime Count`, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = Offence_Type, 
+              values_from = Crime_Count, 
+              values_fill = 0) %>%
+  mutate(
+    Total_Crime = Violent + Property + Other,
+    Community_Name = trimws(Community)   # clean any extra spaces
+  ) %>%
+  select(Community_Name, Total_Crime, Violent, Property, Other)
+
+# create a lookup table from boundaries 
+calgary_lookup <- boundaries.calgary %>%
+  select(Community_Code = COMM_CODE,
+         Community_Name = NAME) %>%
+  mutate(Community_Name = trimws(Community_Name))
+
+# join crime to the lookup (match on name)
+crime.calgary_with_code <- crime.rate.calgary_clean %>%
+  left_join(calgary_lookup, by = "Community_Name") %>%
+  filter(!is.na(Community_Code))   # drop any that didn't match
+str(crime.calgary_with_code)
+
+# now calculate rates using population (which also uses Community_Code)
+crime.calgary_rates <- crime.calgary_with_code %>%
+  left_join(pop.calgary %>% select(Community_Code, Pop_2021), 
+            by = "Community_Code") %>%
+  mutate(
+    Total_Rate_1000    = round(Total_Crime / Pop_2021 * 1000, 2),
+    Violent_Rate_1000  = round(Violent   / Pop_2021 * 1000, 2),
+    Property_Rate_1000 = round(Property / Pop_2021 * 1000, 2)
+  ) %>%
+  filter(Pop_2021 > 50) %>%
+  arrange(desc(Total_Rate_1000))
+str(crime.calgary_rates)
+
+
+# aggressive name cleaning function
+clean_name <- function(x) {
+  x %>%
+    str_trim() %>%
+    str_to_lower() %>%
+    str_replace_all("[[:punct:]]", " ") %>%   # remove slashes, commas, etc.
+    str_squish() %>%                          # collapse multiple spaces
+    str_replace_all(" / ", " ") %>%
+    str_replace_all("sunalta west", "scaboro sunalta west") %>%  # common variant
+    str_replace_all("st andrews heights", "st. andrews heights")
+}
+
+# apply cleaning to both sides
+crime.rate.calgary_clean <- crime.rate.calgary_clean %>%
+  mutate(Community_Name_Clean = clean_name(Community_Name))
+
+calgary_lookup <- calgary_lookup %>%
+  mutate(Community_Name_Clean = clean_name(Community_Name))
+
+# join on cleaned names (primary match)
+crime.calgary_with_code <- crime.rate.calgary_clean %>%
+  left_join(calgary_lookup %>% select(Community_Code, Community_Name_Clean), 
+            by = "Community_Name_Clean") %>%
+  filter(!is.na(Community_Code))
+
+# stubborn mismatches
+manual_fix <- tibble(
+  Community_Name_Clean = c(
+    "albert park radisson heights", "downtown commercial core", "downtown east village",
+    "downtown west end", "forest lawn industrial", "greenview industrial park",
+    "manchester industrial", "scaboro sunalta west", "st andrews heights",
+    "winston heights mountview", "calgary international airport"
+  ),
+  Community_Code = c(
+    "ALP", "DNC", "DEV", "DWE", "FLI", "GIP", "MNI", "SSW", "SAH", "WHM", "YKA"  
+  )
+)
+
+# apply manual fixes where automatic join failed
+crime.calgary_with_code <- crime.rate.calgary_clean %>%
+  left_join(calgary_lookup %>% select(Community_Code, Community_Name_Clean), 
+            by = "Community_Name_Clean") %>%
+  left_join(manual_fix, by = "Community_Name_Clean") %>%
+  mutate(Community_Code = coalesce(Community_Code.x, Community_Code.y)) %>%
+  select(-Community_Code.x, -Community_Code.y) %>%
+  filter(!is.na(Community_Code))
+
+
+crime.calgary_rates <- crime.calgary_with_code %>%
+  # keep only necessary columns from crime + code
+  select(Community_Code, 
+         Crime_Community_Name = Community_Name,   # rename to avoid conflict
+         Total_Crime, Violent, Property) %>%
+  # join population 
+  left_join(pop.calgary %>% 
+              select(Community_Code, Pop_2021, Community_Name), 
+            by = "Community_Code") %>%
+  # calculate rates
+  mutate(
+    Total_Rate_1000    = round(Total_Crime / Pop_2021 * 1000, 2),
+    Violent_Rate_1000  = round(Violent   / Pop_2021 * 1000, 2),
+    Property_Rate_1000 = round(Property / Pop_2021 * 1000, 2)
+  ) %>%
+  
+  filter(Pop_2021 > 50) %>%
+  arrange(desc(Total_Rate_1000)) %>%
+  
+  # final clean selection
+  select(Community_Code, 
+         Community_Name,                  
+         Pop_2021,
+         Total_Crime, Violent, Property,
+         Total_Rate_1000, Violent_Rate_1000, Property_Rate_1000,
+         Crime_Community_Name) %>%          # keep original for reference if needed
+  
+  relocate(Community_Name, .after = Community_Code)
+
+str(crime.calgary_rates)
+
+
+# EDMONTON CRIME: Project points and join to neighbourhoods 
+historic.edmonton_sf <- historic.edmonton %>%
+  filter(!is.na(x), !is.na(y)) %>%
+  st_as_sf(coords = c("x", "y"), crs = 3776, remove = FALSE) %>%   
+  st_transform(crs = 4326)  # match boundaries (WGS84)
+
+# convert boundaries to sf
+boundaries.edmonton_sf <- boundaries.edmonton %>%
+  st_as_sf(wkt = "geom", crs = 4326) %>%
+  rename(Neighbourhood_Number = `Neighbourhood Number`,
+         Neighbourhood_Name = `Friendly Name`) %>%
+  select(Neighbourhood_Number, Neighbourhood_Name, geom)
+
+# spatial join + classify offence types 
+edmonton_crime_sf <- historic.edmonton_sf %>%
+  st_join(boundaries.edmonton_sf, join = st_intersects) %>%
+  filter(!is.na(Neighbourhood_Number)) %>%
+  mutate(
+    Year = lubridate::year(`Date Reported`),
+    Offence_Type = case_when(
+      Occurrence_Category == "Violent" ~ "Violent",
+      Occurrence_Category == "Non-Violent" ~ "Property",
+      TRUE ~ "Other"
+    )
+  )
+
+# aggregate to neighbourhood level
+edmonton_crime_agg <- edmonton_crime_sf %>%
+  st_drop_geometry() %>%
+  group_by(Neighbourhood_Number, Neighbourhood_Name, Offence_Type) %>%
+  summarise(Crime_Count = n(), .groups = "drop") %>%
+  pivot_wider(names_from = Offence_Type, values_from = Crime_Count, values_fill = 0) %>%
+  mutate(Total_Crime = Violent + Property + Other)
+
+# add population and rates
+edmonton_rates <- edmonton_crime_agg %>%
+  mutate(Neighbourhood_Number=as.character(Neighbourhood_Number)) %>%
+  left_join(pop.edmonton, by = "Neighbourhood_Number") %>%
+  mutate(
+    Total_Rate_1000    = round(Total_Crime / Pop_2021 * 1000, 2),
+    Violent_Rate_1000  = round(Violent   / Pop_2021 * 1000, 2),
+    Property_Rate_1000 = round(Property / Pop_2021 * 1000, 2)
+  ) %>%
+  filter(Pop_2021 > 50)
+
+glimpse(edmonton_rates)
+
+# prepare Edmonton DAs as sf
+edmonton_das_sf <- edmonton %>%
+  st_as_sf(wkt = "Geometry", crs = 4326) %>%
+  rename(DAUID = da_int) %>%
+  mutate(DAUID = as.character(DAUID))
+
+# join CIMD to DAs
+edas_cimd <- edmonton_das_sf %>%
+  left_join(cimd_alberta, by = "DAUID")
+
+# spatial intersection + pop-weighted average for Edmonton neighbourhoods
+edmonton_cimd <- edas_cimd %>%
+  st_intersection(boundaries.edmonton_sf) %>%
+  mutate(intersect_area = as.numeric(st_area(Geometry))) %>%
+  group_by(Neighbourhood_Number) %>%
+  summarise(
+    Res_Instab_Score    = weighted.mean(Res_Instability_Score,    DA.Population * intersect_area, na.rm = TRUE),
+    Econ_Dep_Score      = weighted.mean(Econ_Dependency_Score,    DA.Population * intersect_area, na.rm = TRUE),
+    Sit_Vuln_Score      = weighted.mean(Sit_Vulnerability_Score,  DA.Population * intersect_area, na.rm = TRUE),
+    Ethno_Comp_Score    = weighted.mean(Ethno_Composition_Score, DA.Population * intersect_area, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# final Edmonton dataset
+edmonton_final <- edmonton_rates %>%
+  left_join(edmonton_cimd %>% mutate(Neighbourhood_Number=as.character(Neighbourhood_Number)), 
+            by = "Neighbourhood_Number")
+
+
+# descriptive comparison
+bind_rows(
+  edmonton_final %>% mutate(City = "Edmonton") %>% 
+    select(City, Violent_Rate_1000, Property_Rate_1000, Res_Instab_Score, Econ_Dep_Score),
+  crime.calgary_rates %>% mutate(City = "Calgary") %>%   # add CIMD when ready
+    select(City, Violent_Rate_1000, Property_Rate_1000)
+) %>%
+  group_by(City) %>%
+  summarise(across(everything(), list(mean = mean, sd = sd), na.rm = TRUE))
+
+# correlations 
+cor(edmonton_final %>% select(ends_with("_Score"), ends_with("_Rate_1000")), use = "pairwise.complete.obs")
+
+
+
+# 
+boundaries.calgary_sf <- boundaries.calgary %>%
+  st_as_sf(wkt = "MULTIPOLYGON", crs = 4326) %>%
+  rename(
+    Community_Code = COMM_CODE,
+    Community_Name = NAME
+  ) %>%
+  rename(geometry = MULTIPOLYGON) %>% 
+  select(Community_Code, Community_Name, geometry)
+
+
+lda_sf <- lda %>%
+  mutate(DAUID = as.character(DAUID)) %>%
+  st_transform(4326)
+
+cimd_alberta <- cimd_alberta %>%
+  mutate(DAUID = as.character(DAUID))
+
+# join CIMD to DA
+lda_cimd <- lda_sf %>%
+  left_join(cimd_alberta, by = "DAUID")
+
+sf::sf_use_s2(FALSE)
+calgary_das <- lda_cimd %>%
+  st_intersection(boundaries.calgary_sf)
+
+calgary_cimd <- calgary_das %>%
+  mutate(intersect_area = as.numeric(st_area(geometry))) %>%
+  group_by(Community_Code) %>%
+  summarise(
+    Res_Instab_Score = weighted.mean(
+      Res_Instability_Score,
+      DA.Population * intersect_area,
+      na.rm = TRUE
+    ),
+    Econ_Dep_Score = weighted.mean(
+      Econ_Dependency_Score,
+      DA.Population * intersect_area,
+      na.rm = TRUE
+    ),
+    Sit_Vuln_Score = weighted.mean(
+      Sit_Vulnerability_Score,
+      DA.Population * intersect_area,
+      na.rm = TRUE
+    ),
+    Ethno_Comp_Score = weighted.mean(
+      Ethno_Composition_Score,
+      DA.Population * intersect_area,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+calgary_final <- crime.calgary_rates %>%
+  left_join(calgary_cimd, by = "Community_Code")
+
+glimpse(calgary_final)
+
+
+
+combined_data <- bind_rows(
+  edmonton_final %>% mutate(City = "Edmonton"),
+  calgary_final %>% mutate(City = "Calgary")
+)
+```
+
+
+
+### Data visualization
+```{r}
+ggplot(crime.calgary_rates, aes(x = Total_Rate_1000)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(
+    title = "Distribution of Total Crime Rate in Calgary Communities",
+    x = "Crime Rate per 1,000 Residents",
+    y = "Number of Communities"
+  ) +
+  theme_minimal()
+
+
+ggplot(calgary_final, aes(x = Res_Instab_Score, y = Violent_Rate_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", color = "red") +
+  labs(
+    title = "Residential Instability vs Violent Crime Rate (Calgary)",
+    x = "Residential Instability Score (CIMD)",
+    y = "Violent Crime Rate per 1,000"
+  ) +
+  theme_minimal()
+
+
+calgary_final <- st_as_sf(calgary_final)
+ggplot(calgary_final) +
+  geom_sf(aes(fill = Violent_Rate_1000), color = "gray") +
+  scale_fill_viridis_c(option = "plasma") +
+  labs(
+    title = "Violent Crime Rate Across Calgary Communities",
+    fill = "Rate per 1,000"
+  ) +
+  theme_minimal()
+```
+
+
+### Modeling
+```{r}
+# regression models
+model_violent <- lm(Violent_Rate_1000 ~ Res_Instab_Score + Econ_Dep_Score + Sit_Vuln_Score, 
+                    data = edmonton_final)
+summary(model_violent)
+
+model_property <- lm(Property_Rate_1000 ~ Res_Instab_Score + Econ_Dep_Score + Sit_Vuln_Score, 
+                     data = edmonton_final)
+summary(model_property)
+
+
+model_calgary_violent <- lm(
+  Violent_Rate_1000 ~ Res_Instab_Score + Econ_Dep_Score + Sit_Vuln_Score,
+  data = calgary_final
+)
+
+summary(model_calgary_violent)
+
+model_calgary_property <- lm(
+  Property_Rate_1000 ~ Res_Instab_Score + Econ_Dep_Score + Sit_Vuln_Score,
+  data = calgary_final
+)
+
+summary(model_calgary_property)
+
+
+model_compare <- lm(
+  Violent_Rate_1000 ~ Res_Instab_Score * City + Econ_Dep_Score + Sit_Vuln_Score,
+  data = combined_data
+)
+
+summary(model_compare)
+```
+
